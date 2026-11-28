@@ -18,6 +18,7 @@ import {
 } from "./types";
 import { formatItemTitle } from "./title-format";
 import { ClipPreloader } from "./preloader";
+import { VideoPosterCache } from "./video-poster";
 import "./editor";
 
 interface ListedItem {
@@ -63,6 +64,7 @@ class MediaGalleryListCard extends LitElement {
   private _rotationErrorStreak = 0;
   private _rotationMuted = true;
   private _preloader = new ClipPreloader();
+  private _posters = new VideoPosterCache();
 
   @state() private _items: ListedItem[] = [];
   @state() private _loading = false;
@@ -112,6 +114,7 @@ class MediaGalleryListCard extends LitElement {
       throw new Error("preload must be a boolean");
     }
     this._preloader.dispose();
+    this._posters.cancelPending();
     this._config = config;
     this._loadedFor = undefined;
     this._playing = undefined;
@@ -140,6 +143,7 @@ class MediaGalleryListCard extends LitElement {
     }
     this._playing = undefined;
     this._preloader.dispose();
+    this._posters.dispose();
   }
 
   public getCardSize(): number {
@@ -205,6 +209,9 @@ class MediaGalleryListCard extends LitElement {
       if (this._config.reverse) videos = videos.reverse();
       videos = videos.slice(0, this._config.max_items ?? DEFAULT_MAX_ITEMS);
 
+      // Drop any poster work from a previous folder/load before starting anew.
+      this._posters.cancelPending();
+
       const items: ListedItem[] = await Promise.all(
         videos.map(async (item) => {
           let thumbnailUrl: string | undefined;
@@ -214,6 +221,11 @@ class MediaGalleryListCard extends LitElement {
             } catch {
               thumbnailUrl = undefined;
             }
+          }
+          // Reuse a previously captured local poster when the provider has none.
+          if (!thumbnailUrl) {
+            const cached = this._posters.peek(item.media_content_id);
+            if (typeof cached === "string") thumbnailUrl = cached;
           }
           return {
             item,
@@ -231,6 +243,10 @@ class MediaGalleryListCard extends LitElement {
       if (this._rotationEnabled && items.length && this._playing === undefined) {
         this._playRotationIndex(0);
       }
+      // Provider thumbnails (UniFi/Frigate/…) already filled above. For local
+      // media and similar sources with no thumbnail field, grab a frame in the
+      // background so the list stays responsive.
+      void this._fillMissingPosters(items);
     } catch (err) {
       this._error = `${this._t("load_error")}: ${
         err instanceof Error ? err.message : String(err)
@@ -239,6 +255,34 @@ class MediaGalleryListCard extends LitElement {
     } finally {
       this._loading = false;
     }
+  }
+
+  /**
+   * For items still missing a thumbnail, resolve the clip and capture a small
+   * JPEG frame. Updates `_items` as each poster arrives so the UI fills in
+   * without waiting for the slowest clip.
+   */
+  private async _fillMissingPosters(items: ListedItem[]): Promise<void> {
+    if (!this._hass || !items.length) return;
+    const hass = this._hass;
+    await Promise.all(
+      items.map(async (listed) => {
+        if (listed.thumbnailUrl) return;
+        if (isHlsMime(listed.item.media_content_type ?? "")) return;
+        const contentId = listed.item.media_content_id;
+        const posterUrl = await this._posters.get(
+          hass,
+          contentId,
+          listed.item.media_content_type
+        );
+        if (!posterUrl || !this.isConnected) return;
+        this._items = this._items.map((it) =>
+          it.item.media_content_id === contentId && !it.thumbnailUrl
+            ? { ...it, thumbnailUrl: posterUrl }
+            : it
+        );
+      })
+    );
   }
 
   private async _resolveFor(listed: ListedItem): Promise<PlayingItem | undefined> {
