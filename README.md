@@ -32,6 +32,9 @@ out of the box** — current and future ones.
 - **Built-in source browser**: click through the media tree in the card editor and
   pick your folder — no URI hand-editing
 - Signed thumbnails, empty state, readable inline errors, English/German UI
+- **Local-media posters**: when a source omits `thumbnail` (e.g. `/media` mp4s),
+  the card captures a small JPEG frame in the browser (grid/list stay usable).
+  Optional on-disk jpg sidecars are a possible future optimization for huge clips.
 
 **Inline playback** — tap a row, the clip plays right there:
 
