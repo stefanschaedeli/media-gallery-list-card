@@ -171,12 +171,12 @@ function captureFrameFromVideoUrl(
     video.defaultMuted = true;
     video.playsInline = true;
     video.setAttribute("playsinline", "");
-    // Prefer metadata so large local mp4s are not fully buffered up front.
-    // Seeking may still pull more bytes; that is unavoidable for a real frame.
-    video.preload = "metadata";
+    // auto: metadata-only often leaves seekable empty, so seek never lands a frame.
+    video.preload = "auto";
 
     let settled = false;
     let seekHandler: (() => void) | undefined;
+    let loadedDataHandler: (() => void) | undefined;
 
     const finish = (outcome: {
       poster?: PosterResult;
@@ -189,6 +189,15 @@ function captureFrameFromVideoUrl(
       if (seekHandler) {
         video.removeEventListener("seeked", seekHandler);
         seekHandler = undefined;
+      }
+      if (loadedDataHandler) {
+        video.removeEventListener("loadeddata", loadedDataHandler);
+        loadedDataHandler = undefined;
+      }
+      try {
+        video.pause();
+      } catch {
+        /* ignore */
       }
       video.removeAttribute("src");
       video.load();
@@ -249,19 +258,56 @@ function captureFrameFromVideoUrl(
       }
     };
 
-    const drawAfterPaint = (): void => {
-      const rvfc = (
-        video as HTMLVideoElement & {
-          requestVideoFrameCallback?: (
-            cb: (now: number, meta: unknown) => void
-          ) => number;
-        }
-      ).requestVideoFrameCallback;
-      if (typeof rvfc === "function") {
-        rvfc.call(video, () => draw());
+    /**
+     * Do not wait on requestVideoFrameCallback while paused: Chrome/Edge often
+     * never fire it without playback, so captures hang until CAPTURE_TIMEOUT_MS
+     * and tiles stay as play icons. Brief muted play forces a decoded frame.
+     */
+    const drawAfterDecodedFrame = (): void => {
+      if (signal.aborted || settled) return;
+      const paint = () => {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => draw());
+        });
+      };
+      const playAttempt = video.play();
+      if (playAttempt && typeof playAttempt.then === "function") {
+        playAttempt
+          .then(() => {
+            try {
+              video.pause();
+            } catch {
+              /* ignore */
+            }
+            paint();
+          })
+          .catch(() => paint());
         return;
       }
-      draw();
+      paint();
+    };
+
+    const seekToTime = (seekTo: number): void => {
+      if (seekTo <= 0) {
+        drawAfterDecodedFrame();
+        return;
+      }
+      if (video.seekable.length === 0) {
+        drawAfterDecodedFrame();
+        return;
+      }
+      seekHandler = () => {
+        seekHandler = undefined;
+        drawAfterDecodedFrame();
+      };
+      video.addEventListener("seeked", seekHandler);
+      try {
+        video.currentTime = seekTo;
+      } catch {
+        if (seekHandler) video.removeEventListener("seeked", seekHandler);
+        seekHandler = undefined;
+        drawAfterDecodedFrame();
+      }
     };
 
     const seekThenDraw = (): void => {
@@ -273,23 +319,23 @@ function captureFrameFromVideoUrl(
             ? Math.min(SEEK_SECONDS, duration * 0.1)
             : 0;
 
-      if (seekTo <= 0 || video.seekable.length === 0) {
-        drawAfterPaint();
+      if (seekTo > 0 && video.seekable.length === 0) {
+        // Wait one more ready event so progressive mp4s expose a seek range.
+        const onReady = () => {
+          if (loadedDataHandler !== onReady) return;
+          loadedDataHandler = undefined;
+          video.removeEventListener("loadeddata", onReady);
+          seekToTime(seekTo);
+        };
+        loadedDataHandler = onReady;
+        video.addEventListener("loadeddata", onReady, { once: true });
+        if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+          onReady();
+        }
         return;
       }
 
-      seekHandler = () => {
-        seekHandler = undefined;
-        drawAfterPaint();
-      };
-      video.addEventListener("seeked", seekHandler);
-      try {
-        video.currentTime = seekTo;
-      } catch {
-        if (seekHandler) video.removeEventListener("seeked", seekHandler);
-        seekHandler = undefined;
-        drawAfterPaint();
-      }
+      seekToTime(seekTo);
     };
 
     video.addEventListener(
