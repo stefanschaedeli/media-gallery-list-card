@@ -48,7 +48,7 @@ export class VideoPosterCache {
     }
     this._controllers.clear();
     this._inflight.clear();
-    this._active = 0;
+    // _active is not reset: aborted tasks release their slot in _withSlot's finally.
     const waiters = this._waiters.splice(0);
     for (const wake of waiters) wake();
   }
@@ -235,8 +235,13 @@ function captureFrameFromVideoUrl(
     };
 
     const draw = (): void => {
-      if (signal.aborted || !video.videoWidth || !video.videoHeight) {
+      if (signal.aborted) {
         finish({});
+        return;
+      }
+      if (!video.videoWidth || !video.videoHeight) {
+        // No decodable video track (e.g. HEVC in Chrome): do not retry on every load.
+        finish({ permanentFailure: true });
         return;
       }
       try {
